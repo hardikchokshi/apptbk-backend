@@ -1,0 +1,22 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+out/
+publish/
+
+# Visual Studio / IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.slnLaunch.user
+*.pubxml.user
+
+# Local secrets / env files (never commit)
+appsettings.Local.json
+*.env
+.env*
+
+# Runtime uploads (user content) never belong in git or the deploy package
+**/wwwroot/uploads/
