@@ -97,27 +97,49 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'deploy-production'
     needs: build
     runs-on: ubuntu-latest
+    # Production runs on Azure Container Apps: build images from the tested publish output,
+    # push them to GitHub Container Registry, then point the Container Apps at the new images.
+    # Azure sign-in uses OIDC (federated credential) - no password stored in GitHub.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     environment:
       name: production
       url: ${{ vars.API_URL }}
+    env:
+      API_IMAGE: ghcr.io/${{ github.repository_owner }}/apptbk-api:${{ github.sha }}
+      CPANEL_IMAGE: ghcr.io/${{ github.repository_owner }}/apptbk-cpanel:${{ github.sha }}
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: out
 
-      - name: Deploy API
-        uses: azure/webapps-deploy@v3
-        with:
-          app-name: ${{ vars.API_APP_NAME }}
-          publish-profile: ${{ secrets.API_PUBLISH_PROFILE }}
-          package: out/api
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Deploy CPanel
-        uses: azure/webapps-deploy@v3
+      - name: Build & push images
+        run: |
+          docker build -f Dockerfile --build-arg APP_DLL=PhysicianBooking.API.dll    -t "$API_IMAGE"    out/api
+          docker build -f Dockerfile --build-arg APP_DLL=PhysicianBooking.CPanel.dll -t "$CPANEL_IMAGE" out/cpanel
+          docker push "$API_IMAGE"
+          docker push "$CPANEL_IMAGE"
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
         with:
-          app-name: ${{ vars.CPANEL_APP_NAME }}
-          publish-profile: ${{ secrets.CPANEL_PUBLISH_PROFILE }}
-          package: out/cpanel
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Container Apps
+        uses: azure/cli@v2
+        with:
+          inlineScript: |
+            az containerapp update -n "${{ vars.API_APP_NAME }}"    -g "${{ vars.AZURE_RESOURCE_GROUP }}" --image "$API_IMAGE"
+            az containerapp update -n "${{ vars.CPANEL_APP_NAME }}" -g "${{ vars.AZURE_RESOURCE_GROUP }}" --image "$CPANEL_IMAGE"
 
       - name: Smoke test (API /health)
         run: curl -fsS --retry 10 --retry-delay 15 --retry-all-errors "${{ vars.API_URL }}/health"
