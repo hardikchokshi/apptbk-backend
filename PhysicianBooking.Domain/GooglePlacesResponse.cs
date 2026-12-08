@@ -1,4 +1,5 @@
-﻿using System;
+﻿using PhysicianBooking.Domain.Modal;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -33,7 +34,7 @@ namespace PhysicianBooking.Domain
         public Location? Location { get; set; }
 
         [JsonPropertyName("regularOpeningHours")]
-        public OpeningHours? RegularOpeningHours { get; set; }
+        public RegularOpeningHours? RegularOpeningHours { get; set; }
     }
 
     public class AddressComponent

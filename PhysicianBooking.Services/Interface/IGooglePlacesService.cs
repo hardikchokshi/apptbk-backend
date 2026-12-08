@@ -1,4 +1,5 @@
 ﻿using PhysicianBooking.Domain;
+using PhysicianBooking.Domain.Modal;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -11,7 +12,6 @@ namespace PhysicianBooking.Services.Interface
     {
         Task<string> SearchPlaces(string query);
         Task<GooglePlacesResponse> SearchAndSaveBusinesses(string category, string zipCode);
-
-        Task<bool> GetWeekdayDescriptionsAsync();
+        Task<List<CategoryZipModal>> GetCategoryZips();
     }
 }
