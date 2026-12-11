@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using PhysicianBooking.Domain.Modal;
 using PhysicianBooking.Services.Implementation;
 
 namespace PhysicianBooking.API.Controllers
@@ -39,13 +40,21 @@ namespace PhysicianBooking.API.Controllers
         public async Task<IActionResult> Search()
         {
             var categoryZipList = await _service.GetCategoryZips();
+            var results = new List<PlacesImportResult>();
 
-            foreach (var categoryZip in categoryZipList)
+            try
             {
-                await _service.SearchAndSaveBusinesses(categoryZip.Category, categoryZip.Zip);
+                foreach (var categoryZip in categoryZipList)
+                {
+                    results.Add(await _service.SearchAndSaveBusinesses(categoryZip.Category, categoryZip.Zip));
+                }
             }
-            //await _service.SearchAndSaveBusinesses("Physical Therapy", "48187");
-            return Ok();
+            catch (GooglePlacesFatalException ex)
+            {
+                // Google rejected the request (key, billing, bad request): stop the whole run
+                return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message, completed = results });
+            }
+            return Ok(results);
         }
 
     }

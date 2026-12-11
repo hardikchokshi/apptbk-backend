@@ -11,7 +11,7 @@ namespace PhysicianBooking.Services.Interface
     public interface IGooglePlacesService
     {
         Task<string> SearchPlaces(string query);
-        Task<GooglePlacesResponse> SearchAndSaveBusinesses(string category, string zipCode);
+        Task<PlacesImportResult> SearchAndSaveBusinesses(string category, string zipCode);
         Task<List<CategoryZipModal>> GetCategoryZips();
     }
 }
