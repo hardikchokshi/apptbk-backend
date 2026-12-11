@@ -1,25 +1,25 @@
 ﻿using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
-using PhysicianBooking.Services.Implementation;
+using PhysicianBooking.Services.Interface;
 
 namespace PhysicianBooking.API.Controllers
 {
     /// <summary>
-    /// Data-import endpoints that call the PAID Google Places API and save results to the database.
-    /// Disabled unless "Features:GooglePlacesImport" is true. Keep it OFF in Production:
-    /// the site reads from the database, so production never needs Google.
+    /// Runs one batch of the Google Places import by hand (for testing on Dev).
+    /// Calls the PAID Google Places API, within the job's daily request cap.
+    /// Disabled unless "Features:GooglePlacesImport" is true. Keep it OFF in Production.
     /// </summary>
     [Route("api/[controller]")]
     [ApiController]
     public class GooglePlaceController : ControllerBase, IActionFilter
     {
-        private readonly GooglePlacesService _service;
+        private readonly IPlacesImportJob _job;
         private readonly bool _importEnabled;
 
-        public GooglePlaceController(GooglePlacesService service, IConfiguration configuration)
+        public GooglePlaceController(IPlacesImportJob job, IConfiguration configuration)
         {
-            _service = service;
+            _job = job;
             _importEnabled = configuration.GetValue<bool>("Features:GooglePlacesImport");
         }
 
@@ -35,18 +35,11 @@ namespace PhysicianBooking.API.Controllers
         [NonAction]
         public void OnActionExecuted(ActionExecutedContext context) { }
 
-        [HttpGet("search")]
-        public async Task<IActionResult> Search(string category, string zip)
+        [HttpGet("Job")]
+        public async Task<IActionResult> Search(CancellationToken cancellationToken)
         {
-            var results = await _service.SearchAndSaveBusinesses(category, zip);
-            return Ok(results);
-        }
-
-        [HttpGet("searchhours")]
-        public async Task<IActionResult> SearchHours()
-        {
-            var results = await _service.GetWeekdayDescriptionsAsync();
-            return Ok(results);
+            var summary = await _job.RunAsync(cancellationToken);
+            return Ok(summary);
         }
     }
 }

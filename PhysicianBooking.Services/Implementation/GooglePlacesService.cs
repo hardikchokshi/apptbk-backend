@@ -1,5 +1,6 @@
 ﻿using Dapper;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using PhysicianBooking.Domain;
 using PhysicianBooking.Domain.Modal;
 using PhysicianBooking.Services.Interface;
@@ -24,16 +25,27 @@ namespace PhysicianBooking.Services.Implementation
         private readonly HttpClient _httpClient;
         private readonly IConfiguration _config;
         private readonly IDbConnection _db;
+        private readonly ILogger<GooglePlacesService> _logger;
+
+        // Each page costs one billed request; 3 pages = up to 60 places per search.
+        internal const int MaxPages = 3;
+        // Retries after the first attempt, for 429, 5xx, timeouts and network errors.
+        internal const int MaxRetries = 2;
+        // Google needs ~1.5-2s before a nextPageToken works. Tests set these to zero.
+        internal TimeSpan PageDelay { get; set; } = TimeSpan.FromMilliseconds(1500);
+        internal TimeSpan RetryBaseDelay { get; set; } = TimeSpan.FromSeconds(2);
         #endregion
 
         #region Ctor
         public GooglePlacesService(HttpClient httpClient,
             IDbConnection db,
-                                   IConfiguration config)
+            IConfiguration config,
+            ILogger<GooglePlacesService> logger)
         {
             _httpClient = httpClient;
             _config = config;
             _db = db;
+            _logger = logger;
         }
         #endregion
 
@@ -113,218 +125,250 @@ namespace PhysicianBooking.Services.Implementation
         //    return reuslt;
         //}
 
-        public async Task<GooglePlacesResponse> SearchAndSaveBusinesses(string category, string zipCode)
+        /// <summary>
+        /// Searches Google for one specialty in one zip code and saves the results.
+        /// A page that keeps failing ends the search early but keeps the pages already
+        /// fetched (see Error in the result). Throws GooglePlacesFatalException when
+        /// Google rejects the request itself (400/401/403): stop the whole run then.
+        /// </summary>
+        public async Task<PlacesImportResult> SearchAndSaveBusinesses(string category, string zipCode)
         {
-
-
             var apiKey = _config["GoogleApi:ApiKey"];
             if (string.IsNullOrEmpty(apiKey))
                 throw new InvalidOperationException("Google API Key is not configured.");
             var url = "https://places.googleapis.com/v1/places:searchText";
+            var result = new PlacesImportResult { Category = category, ZipCode = zipCode };
             var allBusinessResults = new List<Domain.Place>();
             string? currentPageToken = null;
-            // Field mask explicitly scoped
-            //var fieldMask = "places.id,places.displayName,places.formattedAddress," +
-            //                "places.reviews,places.nationalPhoneNumber,places.websiteUri," +
-            //                "places.rating,places.userRatingCount,nextPageToken";
             var fieldMask = "places.id,places.displayName,places.formattedAddress,places.addressComponents," +
             "places.reviews,places.nationalPhoneNumber,places.websiteUri," +
-            "places.rating,places.userRatingCount,nextPageToken";
-            do
+            "places.rating,places.userRatingCount,places.regularOpeningHours.weekdayDescriptions,nextPageToken";
+
+            for (int page = 1; page <= MaxPages; page++)
             {
                 var requestBody = new
                 {
                     textQuery = $"{category} near {zipCode}, USA", // "near" often performs better than "in"
                     pageSize = 20,
                     pageToken = currentPageToken
-                    // REMOVED includedType unless your method ONLY handles doctors
                 };
 
-                using var request = new HttpRequestMessage(HttpMethod.Post, url);
-                request.Headers.Add("X-Goog-Api-Key", apiKey);
-                request.Headers.Add("X-Goog-FieldMask", fieldMask);
-                request.Content = JsonContent.Create(requestBody);
+                var data = await SendPageWithRetry(url, apiKey, fieldMask, requestBody, result, page);
+                if (data == null)
+                    break; // result.Error is set; keep the pages we already have
 
-                using var response = await _httpClient.SendAsync(request);
-
-                if (!response.IsSuccessStatusCode)
+                if (data.Places != null)
                 {
-                    var errorBody = await response.Content.ReadAsStringAsync();
-                    //_logger.LogError("Google Places API error: {StatusCode} - {Body}", response.StatusCode, errorBody);
-                    break;
-                }
-
-                var data = await response.Content.ReadFromJsonAsync<GooglePlacesResponse>();
-
-                if (data?.Places != null)
-                {
-                    // Filter results to only include the exact zip code
+                    // Only keep places whose address has this exact zip code
                     var filteredPlaces = data.Places.Where(p =>
                         p.AddressComponents != null &&
-                        p.AddressComponents.Any(c =>
-                             c.LongText == zipCode // or use .Contains if you want to match 48187-1234
-                        )
+                        p.AddressComponents.Any(c => c.LongText == zipCode)
                     ).ToList();
                     allBusinessResults.AddRange(filteredPlaces);
                 }
 
-                currentPageToken = data?.NextPageToken;
+                currentPageToken = data.NextPageToken;
+                if (string.IsNullOrEmpty(currentPageToken))
+                    break;
 
-                // CRITICAL: Keep this uncommented. Google needs ~1.5–2s to index the next page token.
-                if (!string.IsNullOrEmpty(currentPageToken))
-                {
-                    await Task.Delay(1500);
-                }
-            } while (!string.IsNullOrEmpty(currentPageToken));
-
-            var finalResult = new GooglePlacesResponse
-            {
-                Places = allBusinessResults,
-                NextPageToken = null // fully exhausted
-            };
-
-            // Safe parse for non-numeric postal codes (UK, CA, etc.)
-            if (long.TryParse(zipCode, out long numericPincode))
-            {
-                this.SavePlaces(finalResult, category, numericPincode);
+                if (page < MaxPages)
+                    await Task.Delay(PageDelay);
             }
+
+            result.Found = allBusinessResults.Count;
+
+            // Non-numeric postal codes (UK, CA, etc.) are saved with zip 0
+            if (!long.TryParse(zipCode, out long numericPincode))
+            {
+                _logger.LogWarning("Postal code {ZipCode} is non-numeric; saving with zip 0.", zipCode);
+                numericPincode = 0;
+            }
+
+            var (saved, failed) = this.SavePlacesScheduler(allBusinessResults, category, numericPincode);
+            result.Saved = saved;
+            result.Failed = failed;
+
+            if (result.Error != null || failed > 0)
+                _logger.LogWarning("Places import {Category} {ZipCode}: {Requests} requests, {Found} found, {Saved} saved, {Failed} failed. Error: {Error}",
+                    category, zipCode, result.Requests, result.Found, saved, failed, result.Error);
             else
-            {
-                //_logger.LogWarning("Postal code {ZipCode} is non-numeric; saving with 0 or handling separately.", zipCode);
-                this.SavePlaces(finalResult, category, 0);
-            }
+                _logger.LogInformation("Places import {Category} {ZipCode}: {Requests} requests, {Found} found, {Saved} saved.",
+                    category, zipCode, result.Requests, result.Found, saved);
 
-            return finalResult;
+            return result;
         }
 
-
-        public async Task<bool> GetWeekdayDescriptionsAsync()
+        /// <summary>
+        /// Sends one page request. Retries 429, 5xx, timeouts and network errors up to
+        /// MaxRetries times with growing delays. Returns null (and sets result.Error)
+        /// when the page cannot be fetched; throws on 400/401/403.
+        /// </summary>
+        private async Task<GooglePlacesResponse?> SendPageWithRetry(string url, string apiKey, string fieldMask,
+            object requestBody, PlacesImportResult result, int page)
         {
-
-            string placeId = "";
-            Int64 Id = 0;
-
-
-            string dataSql = @"
-SELECT
-    id AS Id,
-    place_id AS PlaceId
-FROM tbl_places
-WHERE id > @Id;";
-
-            var data = await _db.QueryAsync<PhysicianModal>(dataSql, new { Id = 1881 });
-
-            if (data != null)
+            for (int attempt = 0; ; attempt++)
             {
+                if (attempt > 0)
+                    await Task.Delay(RetryBaseDelay * Math.Pow(2, attempt - 1));
 
-                var _apiKey = _config["GoogleApi:ApiKey"];
+                string problem;
+                using var request = new HttpRequestMessage(HttpMethod.Post, url);
+                request.Headers.Add("X-Goog-Api-Key", apiKey);
+                request.Headers.Add("X-Goog-FieldMask", fieldMask);
+                request.Content = JsonContent.Create(requestBody);
+                result.Requests++;
 
-                //if (string.IsNullOrWhiteSpace(placeId))
-                //    throw new ArgumentException("Place ID cannot be empty.", nameof(placeId));
-
-                foreach (var item in data)
+                try
                 {
+                    using var response = await _httpClient.SendAsync(request);
+                    var status = (int)response.StatusCode;
 
-                    placeId = item.PlaceId;
-                    Id = item.Id;
-
-                    // Places API (New) Place Details URL
-                    var url = $"https://places.googleapis.com/v1/places/{placeId}";
-
-                    // Field mask specifically requests opening hours and place name (optional)
-                    var fieldMask = "id,displayName,regularOpeningHours.weekdayDescriptions";
-
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    request.Headers.Add("X-Goog-Api-Key", _apiKey);
-                    request.Headers.Add("X-Goog-FieldMask", fieldMask);
-
-                    // Timeout safety (20 seconds)
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-
-                    using var response = await _httpClient.SendAsync(
-                        request,
-                        HttpCompletionOption.ResponseHeadersRead,
-                        cts.Token
-                    );
-
-                    if (!response.IsSuccessStatusCode)
+                    if (response.IsSuccessStatusCode)
                     {
-                        var errorBody = await response.Content.ReadAsStringAsync(cts.Token);
-                        throw new HttpRequestException(
-                            $"Google Places API error ({response.StatusCode}): {errorBody}"
-                        );
+                        try
+                        {
+                            return await response.Content.ReadFromJsonAsync<GooglePlacesResponse>()
+                                   ?? new GooglePlacesResponse();
+                        }
+                        catch (JsonException ex)
+                        {
+                            // A malformed body will not get better on retry
+                            _logger.LogError(ex, "Google Places returned unreadable JSON for {Category} {ZipCode} page {Page}.",
+                                result.Category, result.ZipCode, page);
+                            result.Error = $"Page {page}: unreadable response from Google.";
+                            return null;
+                        }
                     }
 
-                    var place = await response.Content.ReadFromJsonAsync<PlaceDetailsResponse>(cancellationToken: cts.Token);
+                    var body = await response.Content.ReadAsStringAsync();
+                    if (body.Length > 500) body = body[..500];
 
-                    if (place?.RegularOpeningHours != null)
+                    if (status == 400 || status == 401 || status == 403)
                     {
-                        // Save to database
-                        this.SaveWorkingHours(place.RegularOpeningHours, Id);
-
+                        _logger.LogError("Google Places rejected the request ({StatusCode}): {Body}", status, body);
+                        throw new GooglePlacesFatalException(response.StatusCode,
+                            $"Google Places rejected the request ({status}). Check the API key, billing and request. {body}",
+                            result.Requests);
                     }
+
+                    if (status != 429 && status < 500)
+                    {
+                        _logger.LogError("Google Places error {StatusCode} for {Category} {ZipCode} page {Page}: {Body}",
+                            status, result.Category, result.ZipCode, page, body);
+                        result.Error = $"Page {page}: HTTP {status}.";
+                        return null;
+                    }
+
+                    problem = $"HTTP {status}";
                 }
-                return true;
-            }
+                catch (HttpRequestException ex)
+                {
+                    problem = $"network error: {ex.Message}";
+                }
+                catch (TaskCanceledException)
+                {
+                    problem = "timeout";
+                }
 
-            return false;
+                if (attempt >= MaxRetries)
+                {
+                    _logger.LogError("Google Places {Problem} for {Category} {ZipCode} page {Page}; giving up after {Attempts} attempts.",
+                        problem, result.Category, result.ZipCode, page, attempt + 1);
+                    result.Error = $"Page {page}: {problem} after {attempt + 1} attempts.";
+                    return null;
+                }
+
+                _logger.LogWarning("Google Places {Problem} for {Category} {ZipCode} page {Page}; retrying.",
+                    problem, result.Category, result.ZipCode, page);
+            }
+        }
+
+        public async Task<List<CategoryZipModal>> GetCategoryZips()
+        {
+            // Get all unique category & zip combinations stored in tbl_places
+            string sql = @"
+        SELECT c.name AS Category, CAST(z.code AS TEXT) AS Zip
+FROM public.tbl_specialties c
+CROSS JOIN public.tbl_zipcodes z;";
+
+            var targets = (await _db.QueryAsync<CategoryZipModal>(sql)).ToList();
+            return targets;
         }
 
         #endregion
 
-        #region Private Methods
-        private void SavePlaces(GooglePlacesResponse modal, string category, Int64 zipCode)
+        #region Scheduler Methods
+
+
+        // One row per business per specialty: the same Google place can be listed
+        // under several specialties. Requires the unique constraint
+        // (place_id, specialty) from db/migrations/2026-12-11-places-unique-per-specialty.sql.
+        internal const string UpsertPlaceSql = @"
+        INSERT INTO public.tbl_places (
+            place_id, name, location, latitude, longitude, rating, reviews, phone, 
+            website, google_maps_url, business_status, created_at, specialty, 
+            zip_code, bio, city, state, experience
+        )
+        VALUES (
+            @place_id, @name, @location, @latitude, @longitude, @rating, @reviews, @phone, 
+            @website, @google_maps_url, @business_status, @created_at, @specialty, 
+            @zip_code, @bio, @city, @state, @experience
+        )
+        ON CONFLICT (place_id, specialty)
+        DO UPDATE SET
+            name = EXCLUDED.name,
+            location = EXCLUDED.location,
+            latitude = EXCLUDED.latitude,
+            longitude = EXCLUDED.longitude,
+            rating = EXCLUDED.rating,
+            reviews = EXCLUDED.reviews,
+            phone = EXCLUDED.phone,
+            website = EXCLUDED.website,
+            google_maps_url = EXCLUDED.google_maps_url,
+            business_status = EXCLUDED.business_status,
+            zip_code = EXCLUDED.zip_code,
+            bio = EXCLUDED.bio,
+            city = EXCLUDED.city,
+            state = EXCLUDED.state
+        RETURNING id;";
+
+        // Saves each place in its own transaction, so one bad place does not lose the others.
+        private (int Saved, int Failed) SavePlacesScheduler(List<Domain.Place> places, string category, Int64 zipCode)
         {
-            try
+            int saved = 0, failed = 0;
+            if (places == null || places.Count == 0)
+                return (saved, failed);
+
+            if (_db.State != ConnectionState.Open)
+                _db.Open();
+
+            foreach (var place in places)
             {
-                string sql = @"
-    WITH inserted AS (
-    INSERT INTO public.tbl_places (
-        place_id, name, location, latitude, longitude, rating, reviews, phone, 
-        website, google_maps_url, business_status, created_at, specialty, 
-        zip_code, bio, city, state, experience
-    )
-    SELECT 
-        @place_id, @name, @location, @latitude, @longitude, @rating, @reviews, @phone, 
-        @website, @google_maps_url, @business_status, @created_at, @specialty, 
-        @zip_code, @bio, @city, @state, @experience
-    WHERE NOT EXISTS (
-        SELECT 1 FROM tbl_places WHERE place_id = @place_id
-    )
-    RETURNING id
-)
-SELECT id FROM inserted
-UNION ALL
-SELECT id FROM tbl_places WHERE place_id = @place_id
-LIMIT 1;";
-                foreach (var place in modal.Places)
+                using var transaction = _db.BeginTransaction();
+                try
                 {
                     string city = "", state = "";
                     if (!string.IsNullOrEmpty(place.FormattedAddress))
                     {
-                        // 1. Split by comma
                         var parts = place.FormattedAddress.Split(',');
-
                         if (parts.Length >= 3)
                         {
-                            // The second part is the City
                             city = parts[1].Trim();
-
-                            // The third part is "MI 48150"
-                            string statePart = parts[2].Trim();
-
-                            // Split the state part by space to get just "MI"
-                            state = statePart.Split(' ')[0];
-
+                            var stateParts = parts[2].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                            if (stateParts.Length > 0)
+                            {
+                                state = stateParts[0];
+                            }
                         }
                     }
 
-                    var result = _db.ExecuteScalar<Int64>(sql, new
+                    // Insert new place OR update existing place and return its primary key id
+                    var placeDbId = _db.ExecuteScalar<Int64>(UpsertPlaceSql, new
                     {
                         place_id = (string)place.Id,
-                        name = (string)place.DisplayName?.Text,
+                        name = (string?)place.DisplayName?.Text ?? "",
                         created_at = System.DateTime.Now,
-                        location = (string)place.FormattedAddress,
+                        location = (string?)place.FormattedAddress ?? "",
                         rating = (double?)place.Rating ?? 0,
                         latitude = (double?)place.Location?.Latitude ?? 0,
                         longitude = (double?)place.Location?.Longitude ?? 0,
@@ -339,68 +383,76 @@ LIMIT 1;";
                         city = city,
                         state = state,
                         experience = (int?)null
+                    }, transaction: transaction);
 
-                    });
+                    // Delete old reviews and insert updated reviews
+                    this.SaveReviewsScheduler(place.Reviews, placeDbId, transaction);
+                    //this.SaveWorkingHours(place.RegularOpeningHours, placeDbId);
+                    this.SaveWorkingHours(place.RegularOpeningHours, placeDbId, transaction);
 
-                    this.SaveReviews(place.Reviews, result);
+                    transaction.Commit();
+                    saved++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    _logger.LogError(ex, "Error saving place {PlaceId} ({Category}, zip {ZipCode}).", place.Id, category, zipCode);
+                    try { transaction.Rollback(); }
+                    catch (Exception rollbackEx) { _logger.LogError(rollbackEx, "Rollback failed for place {PlaceId}.", place.Id); }
                 }
             }
-            catch (Exception ex)
+            return (saved, failed);
+        }
+
+        private void SaveReviewsScheduler(List<PhysicianBooking.Domain.Review> modal, Int64 place_id, IDbTransaction transaction)
+        {
+            string deleteSql = @"DELETE FROM public.tbl_reviews WHERE place_id = @place_id;";
+
+            string insertSql = @"
+        INSERT INTO public.tbl_reviews (place_id, author, rating, date, text)
+        VALUES (@place_id, @author, @rating, @date, @text);";
+
+            // 1. Remove old reviews for this place
+            _db.Execute(deleteSql, new { place_id }, transaction: transaction);
+
+            // 2. Insert updated reviews
+            if (modal != null && modal.Count > 0)
             {
+                var reviewList = modal.Select(review => new
+                {
+                    place_id = place_id,
+                    author = (string?)review?.AuthorAttribution?.DisplayName ?? "",
+                    rating = Convert.ToInt32(review?.Rating ?? 0),
+                    date = review?.PublishTime ?? DateTime.Now,
+                    text = (string?)review?.Text?.Text ?? ""
+                }).ToList();
+
+                _db.Execute(insertSql, reviewList, transaction: transaction);
             }
         }
 
-        private void SaveReviews(List<PhysicianBooking.Domain.Review> modal, Int64 place_id)
+        private void SaveWorkingHours(RegularOpeningHours? regularOpeningHours, Int64 place_id, IDbTransaction transaction)
         {
-            string sql = @"
+            // Replace 'public.tbl_working_hours' and column names with your actual table/columns
+            string deleteSql = @"DELETE FROM public.tbl_working_hours WHERE place_id = @place_id;";
 
-    INSERT INTO public.tbl_reviews(
-	place_id, author, rating, date, text)
-    SELECT @place_id, @author, @rating, @date, @text
-    ";
-            if (modal != null)
+            string insertSql = @"
+        INSERT INTO public.tbl_working_hours (place_id, details)
+        VALUES (@place_id, @details);";
+
+            // 1. Remove old working hours for this place
+            _db.Execute(deleteSql, new { place_id }, transaction: transaction);
+
+            // 2. Insert updated working hours
+            if (regularOpeningHours?.WeekdayDescriptions != null && regularOpeningHours.WeekdayDescriptions.Count > 0)
             {
-                foreach (var review in modal)
+                var hoursList = regularOpeningHours.WeekdayDescriptions.Select(desc => new
                 {
-                    _db.Execute(sql, new
-                    {
-                        place_id = (Int64)place_id,
-                        author = (string)review?.AuthorAttribution?.DisplayName,
-                        rating = (int)review?.Rating,
-                        date = (DateTime)review.PublishTime,
-                        text = (string?)review?.Text?.Text,
+                    place_id = place_id,
+                    details = desc
+                }).ToList();
 
-                    });
-                }
-            }
-        }
-
-        private void SaveWorkingHours(RegularOpeningHours modal, Int64 place_id)
-        {
-            try
-            {
-                string sql = @"
-    INSERT INTO public.tbl_working_hours (
-        place_id, details
-    )
-    VALUES (
-        @place_id, @details
-    )
-   RETURNING ""Id"";";
-                foreach (var place in modal.WeekdayDescriptions)
-                {
-
-                    var result = _db.ExecuteScalar<Int64>(sql, new
-                    {
-                        place_id = (Int64)place_id,
-                        details = (string)place,
-
-                    });
-
-                }
-            }
-            catch (Exception ex)
-            {
+                _db.Execute(insertSql, hoursList, transaction: transaction);
             }
         }
 
