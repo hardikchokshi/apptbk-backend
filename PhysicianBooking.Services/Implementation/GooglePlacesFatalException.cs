@@ -11,10 +11,14 @@ namespace PhysicianBooking.Services.Implementation
     {
         public HttpStatusCode StatusCode { get; }
 
-        public GooglePlacesFatalException(HttpStatusCode statusCode, string message)
+        /// <summary>Google requests the failed search sent, the rejected one included.</summary>
+        public int RequestsSent { get; }
+
+        public GooglePlacesFatalException(HttpStatusCode statusCode, string message, int requestsSent = 1)
             : base(message)
         {
             StatusCode = statusCode;
+            RequestsSent = requestsSent;
         }
     }
 }

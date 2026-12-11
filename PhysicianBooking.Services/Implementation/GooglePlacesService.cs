@@ -247,7 +247,8 @@ namespace PhysicianBooking.Services.Implementation
                     {
                         _logger.LogError("Google Places rejected the request ({StatusCode}): {Body}", status, body);
                         throw new GooglePlacesFatalException(response.StatusCode,
-                            $"Google Places rejected the request ({status}). Check the API key, billing and request. {body}");
+                            $"Google Places rejected the request ({status}). Check the API key, billing and request. {body}",
+                            result.Requests);
                     }
 
                     if (status != 429 && status < 500)
