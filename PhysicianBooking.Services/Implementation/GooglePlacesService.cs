@@ -215,12 +215,10 @@ CROSS JOIN public.tbl_zipcodes z;";
         #region Scheduler Methods
 
 
-        private void SavePlacesScheduler(GooglePlacesResponse modal, string category, Int64 zipCode)
-        {
-            if (modal?.Places == null || modal.Places.Count == 0)
-                return;
-
-            string sql = @"
+        // One row per business per specialty: the same Google place can be listed
+        // under several specialties. Requires the unique constraint
+        // (place_id, specialty) from db/migrations/2026-12-11-places-unique-per-specialty.sql.
+        internal const string UpsertPlaceSql = @"
         INSERT INTO public.tbl_places (
             place_id, name, location, latitude, longitude, rating, reviews, phone, 
             website, google_maps_url, business_status, created_at, specialty, 
@@ -231,7 +229,7 @@ CROSS JOIN public.tbl_zipcodes z;";
             @website, @google_maps_url, @business_status, @created_at, @specialty, 
             @zip_code, @bio, @city, @state, @experience
         )
-        ON CONFLICT (place_id) 
+        ON CONFLICT (place_id, specialty)
         DO UPDATE SET
             name = EXCLUDED.name,
             location = EXCLUDED.location,
@@ -243,12 +241,16 @@ CROSS JOIN public.tbl_zipcodes z;";
             website = EXCLUDED.website,
             google_maps_url = EXCLUDED.google_maps_url,
             business_status = EXCLUDED.business_status,
-            specialty = EXCLUDED.specialty,
             zip_code = EXCLUDED.zip_code,
             bio = EXCLUDED.bio,
             city = EXCLUDED.city,
             state = EXCLUDED.state
         RETURNING id;";
+
+        private void SavePlacesScheduler(GooglePlacesResponse modal, string category, Int64 zipCode)
+        {
+            if (modal?.Places == null || modal.Places.Count == 0)
+                return;
 
             if (_db.State != ConnectionState.Open)
                 _db.Open();
@@ -274,7 +276,7 @@ CROSS JOIN public.tbl_zipcodes z;";
                     }
 
                     // Insert new place OR update existing place and return its primary key id
-                    var placeDbId = _db.ExecuteScalar<Int64>(sql, new
+                    var placeDbId = _db.ExecuteScalar<Int64>(UpsertPlaceSql, new
                     {
                         place_id = (string)place.Id,
                         name = (string?)place.DisplayName?.Text ?? "",
