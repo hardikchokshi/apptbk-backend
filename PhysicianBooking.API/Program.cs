@@ -32,7 +32,10 @@ builder.Services.AddScoped<IDbConnection>(x =>
 builder.Services.AddScoped<PlaceRepository>();
 
 // HTTP clients / services
-builder.Services.AddHttpClient<GooglePlacesService>();
+builder.Services.AddHttpClient<IGooglePlacesService, GooglePlacesService>();
+builder.Services.AddScoped<IImportSearchRepository, ImportSearchRepository>();
+builder.Services.AddScoped<IPlacesImportJob, PlacesImportJob>();
+builder.Services.AddHostedService<PhysicianBooking.API.Jobs.PlacesImportHostedService>();
 builder.Services.AddScoped<IPlaceRepository, PlaceRepository>();
 builder.Services.AddScoped<ISpecialtiesRepository, SpecialtiesRepository>();
 builder.Services.AddScoped<ILeadsRepository, LeadsRepository>();
