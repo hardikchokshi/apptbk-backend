@@ -129,7 +129,7 @@ namespace PhysicianBooking.Services.Implementation
             //                "places.rating,places.userRatingCount,nextPageToken";
             var fieldMask = "places.id,places.displayName,places.formattedAddress,places.addressComponents," +
             "places.reviews,places.nationalPhoneNumber,places.websiteUri," +
-            "places.rating,places.userRatingCount,nextPageToken";
+            "places.rating,places.userRatingCount,places.regularOpeningHours.weekdayDescriptions,nextPageToken";
             do
             {
                 var requestBody = new
@@ -186,145 +186,100 @@ namespace PhysicianBooking.Services.Implementation
             // Safe parse for non-numeric postal codes (UK, CA, etc.)
             if (long.TryParse(zipCode, out long numericPincode))
             {
-                this.SavePlaces(finalResult, category, numericPincode);
+                // this.SavePlaces(finalResult, category, numericPincode);
+                this.SavePlacesScheduler(finalResult, category, numericPincode);
             }
             else
             {
                 //_logger.LogWarning("Postal code {ZipCode} is non-numeric; saving with 0 or handling separately.", zipCode);
-                this.SavePlaces(finalResult, category, 0);
+                this.SavePlacesScheduler(finalResult, category, 0);
             }
 
             return finalResult;
         }
 
-
-        public async Task<bool> GetWeekdayDescriptionsAsync()
+        public async Task<List<CategoryZipModal>> GetCategoryZips()
         {
+            // Get all unique category & zip combinations stored in tbl_places
+            string sql = @"
+        SELECT c.name AS Category, CAST(z.code AS TEXT) AS Zip
+FROM public.tbl_specialties c
+CROSS JOIN public.tbl_zipcodes z;";
 
-            string placeId = "";
-            Int64 Id = 0;
-
-
-            string dataSql = @"
-SELECT
-    id AS Id,
-    place_id AS PlaceId
-FROM tbl_places
-WHERE id > @Id;";
-
-            var data = await _db.QueryAsync<PhysicianModal>(dataSql, new { Id = 1881 });
-
-            if (data != null)
-            {
-
-                var _apiKey = _config["GoogleApi:ApiKey"];
-
-                //if (string.IsNullOrWhiteSpace(placeId))
-                //    throw new ArgumentException("Place ID cannot be empty.", nameof(placeId));
-
-                foreach (var item in data)
-                {
-
-                    placeId = item.PlaceId;
-                    Id = item.Id;
-
-                    // Places API (New) Place Details URL
-                    var url = $"https://places.googleapis.com/v1/places/{placeId}";
-
-                    // Field mask specifically requests opening hours and place name (optional)
-                    var fieldMask = "id,displayName,regularOpeningHours.weekdayDescriptions";
-
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    request.Headers.Add("X-Goog-Api-Key", _apiKey);
-                    request.Headers.Add("X-Goog-FieldMask", fieldMask);
-
-                    // Timeout safety (20 seconds)
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-
-                    using var response = await _httpClient.SendAsync(
-                        request,
-                        HttpCompletionOption.ResponseHeadersRead,
-                        cts.Token
-                    );
-
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        var errorBody = await response.Content.ReadAsStringAsync(cts.Token);
-                        throw new HttpRequestException(
-                            $"Google Places API error ({response.StatusCode}): {errorBody}"
-                        );
-                    }
-
-                    var place = await response.Content.ReadFromJsonAsync<PlaceDetailsResponse>(cancellationToken: cts.Token);
-
-                    if (place?.RegularOpeningHours != null)
-                    {
-                        // Save to database
-                        this.SaveWorkingHours(place.RegularOpeningHours, Id);
-
-                    }
-                }
-                return true;
-            }
-
-            return false;
+            var targets = (await _db.QueryAsync<CategoryZipModal>(sql)).ToList();
+            return targets;
         }
 
         #endregion
 
-        #region Private Methods
-        private void SavePlaces(GooglePlacesResponse modal, string category, Int64 zipCode)
+        #region Scheduler Methods
+
+
+        private void SavePlacesScheduler(GooglePlacesResponse modal, string category, Int64 zipCode)
         {
-            try
+            if (modal?.Places == null || modal.Places.Count == 0)
+                return;
+
+            string sql = @"
+        INSERT INTO public.tbl_places (
+            place_id, name, location, latitude, longitude, rating, reviews, phone, 
+            website, google_maps_url, business_status, created_at, specialty, 
+            zip_code, bio, city, state, experience
+        )
+        VALUES (
+            @place_id, @name, @location, @latitude, @longitude, @rating, @reviews, @phone, 
+            @website, @google_maps_url, @business_status, @created_at, @specialty, 
+            @zip_code, @bio, @city, @state, @experience
+        )
+        ON CONFLICT (place_id) 
+        DO UPDATE SET
+            name = EXCLUDED.name,
+            location = EXCLUDED.location,
+            latitude = EXCLUDED.latitude,
+            longitude = EXCLUDED.longitude,
+            rating = EXCLUDED.rating,
+            reviews = EXCLUDED.reviews,
+            phone = EXCLUDED.phone,
+            website = EXCLUDED.website,
+            google_maps_url = EXCLUDED.google_maps_url,
+            business_status = EXCLUDED.business_status,
+            specialty = EXCLUDED.specialty,
+            zip_code = EXCLUDED.zip_code,
+            bio = EXCLUDED.bio,
+            city = EXCLUDED.city,
+            state = EXCLUDED.state
+        RETURNING id;";
+
+            if (_db.State != ConnectionState.Open)
+                _db.Open();
+
+            foreach (var place in modal.Places)
             {
-                string sql = @"
-    WITH inserted AS (
-    INSERT INTO public.tbl_places (
-        place_id, name, location, latitude, longitude, rating, reviews, phone, 
-        website, google_maps_url, business_status, created_at, specialty, 
-        zip_code, bio, city, state, experience
-    )
-    SELECT 
-        @place_id, @name, @location, @latitude, @longitude, @rating, @reviews, @phone, 
-        @website, @google_maps_url, @business_status, @created_at, @specialty, 
-        @zip_code, @bio, @city, @state, @experience
-    WHERE NOT EXISTS (
-        SELECT 1 FROM tbl_places WHERE place_id = @place_id
-    )
-    RETURNING id
-)
-SELECT id FROM inserted
-UNION ALL
-SELECT id FROM tbl_places WHERE place_id = @place_id
-LIMIT 1;";
-                foreach (var place in modal.Places)
+                using var transaction = _db.BeginTransaction();
+                try
                 {
                     string city = "", state = "";
                     if (!string.IsNullOrEmpty(place.FormattedAddress))
                     {
-                        // 1. Split by comma
                         var parts = place.FormattedAddress.Split(',');
-
                         if (parts.Length >= 3)
                         {
-                            // The second part is the City
                             city = parts[1].Trim();
-
-                            // The third part is "MI 48150"
-                            string statePart = parts[2].Trim();
-
-                            // Split the state part by space to get just "MI"
-                            state = statePart.Split(' ')[0];
-
+                            var stateParts = parts[2].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                            if (stateParts.Length > 0)
+                            {
+                                state = stateParts[0];
+                            }
                         }
                     }
 
-                    var result = _db.ExecuteScalar<Int64>(sql, new
+                    // Insert new place OR update existing place and return its primary key id
+                    var placeDbId = _db.ExecuteScalar<Int64>(sql, new
                     {
                         place_id = (string)place.Id,
-                        name = (string)place.DisplayName?.Text,
+                        name = (string?)place.DisplayName?.Text ?? "",
                         created_at = System.DateTime.Now,
-                        location = (string)place.FormattedAddress,
+                        location = (string?)place.FormattedAddress ?? "",
                         rating = (double?)place.Rating ?? 0,
                         latitude = (double?)place.Location?.Latitude ?? 0,
                         longitude = (double?)place.Location?.Longitude ?? 0,
@@ -339,68 +294,72 @@ LIMIT 1;";
                         city = city,
                         state = state,
                         experience = (int?)null
+                    }, transaction: transaction);
 
-                    });
+                    // Delete old reviews and insert updated reviews
+                    this.SaveReviewsScheduler(place.Reviews, placeDbId, transaction);
+                    //this.SaveWorkingHours(place.RegularOpeningHours, placeDbId);
+                    this.SaveWorkingHours(place.RegularOpeningHours, placeDbId, transaction);
 
-                    this.SaveReviews(place.Reviews, result);
+                    transaction.Commit();
                 }
-            }
-            catch (Exception ex)
-            {
-            }
-        }
-
-        private void SaveReviews(List<PhysicianBooking.Domain.Review> modal, Int64 place_id)
-        {
-            string sql = @"
-
-    INSERT INTO public.tbl_reviews(
-	place_id, author, rating, date, text)
-    SELECT @place_id, @author, @rating, @date, @text
-    ";
-            if (modal != null)
-            {
-                foreach (var review in modal)
+                catch (Exception ex)
                 {
-                    _db.Execute(sql, new
-                    {
-                        place_id = (Int64)place_id,
-                        author = (string)review?.AuthorAttribution?.DisplayName,
-                        rating = (int)review?.Rating,
-                        date = (DateTime)review.PublishTime,
-                        text = (string?)review?.Text?.Text,
-
-                    });
+                    transaction.Rollback();
+                    // Log error here (e.g., _logger.LogError(ex, "Error saving place {PlaceId}", place.Id);)
                 }
             }
         }
 
-        private void SaveWorkingHours(RegularOpeningHours modal, Int64 place_id)
+        private void SaveReviewsScheduler(List<PhysicianBooking.Domain.Review> modal, Int64 place_id, IDbTransaction transaction)
         {
-            try
+            string deleteSql = @"DELETE FROM public.tbl_reviews WHERE place_id = @place_id;";
+
+            string insertSql = @"
+        INSERT INTO public.tbl_reviews (place_id, author, rating, date, text)
+        VALUES (@place_id, @author, @rating, @date, @text);";
+
+            // 1. Remove old reviews for this place
+            _db.Execute(deleteSql, new { place_id }, transaction: transaction);
+
+            // 2. Insert updated reviews
+            if (modal != null && modal.Count > 0)
             {
-                string sql = @"
-    INSERT INTO public.tbl_working_hours (
-        place_id, details
-    )
-    VALUES (
-        @place_id, @details
-    )
-   RETURNING ""Id"";";
-                foreach (var place in modal.WeekdayDescriptions)
+                var reviewList = modal.Select(review => new
                 {
+                    place_id = place_id,
+                    author = (string?)review?.AuthorAttribution?.DisplayName ?? "",
+                    rating = Convert.ToInt32(review?.Rating ?? 0),
+                    date = review?.PublishTime ?? DateTime.Now,
+                    text = (string?)review?.Text?.Text ?? ""
+                }).ToList();
 
-                    var result = _db.ExecuteScalar<Int64>(sql, new
-                    {
-                        place_id = (Int64)place_id,
-                        details = (string)place,
-
-                    });
-
-                }
+                _db.Execute(insertSql, reviewList, transaction: transaction);
             }
-            catch (Exception ex)
+        }
+
+        private void SaveWorkingHours(RegularOpeningHours? regularOpeningHours, Int64 place_id, IDbTransaction transaction)
+        {
+            // Replace 'public.tbl_working_hours' and column names with your actual table/columns
+            string deleteSql = @"DELETE FROM public.tbl_working_hours WHERE place_id = @place_id;";
+
+            string insertSql = @"
+        INSERT INTO public.tbl_working_hours (place_id, details)
+        VALUES (@place_id, @details);";
+
+            // 1. Remove old working hours for this place
+            _db.Execute(deleteSql, new { place_id }, transaction: transaction);
+
+            // 2. Insert updated working hours
+            if (regularOpeningHours?.WeekdayDescriptions != null && regularOpeningHours.WeekdayDescriptions.Count > 0)
             {
+                var hoursList = regularOpeningHours.WeekdayDescriptions.Select(desc => new
+                {
+                    place_id = place_id,
+                    details = desc
+                }).ToList();
+
+                _db.Execute(insertSql, hoursList, transaction: transaction);
             }
         }
 

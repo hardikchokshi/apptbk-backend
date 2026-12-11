@@ -35,18 +35,18 @@ namespace PhysicianBooking.API.Controllers
         [NonAction]
         public void OnActionExecuted(ActionExecutedContext context) { }
 
-        [HttpGet("search")]
-        public async Task<IActionResult> Search(string category, string zip)
+        [HttpGet("Job")]
+        public async Task<IActionResult> Search()
         {
-            var results = await _service.SearchAndSaveBusinesses(category, zip);
-            return Ok(results);
+            var categoryZipList = await _service.GetCategoryZips();
+
+            foreach (var categoryZip in categoryZipList)
+            {
+                await _service.SearchAndSaveBusinesses(categoryZip.Category, categoryZip.Zip);
+            }
+            //await _service.SearchAndSaveBusinesses("Physical Therapy", "48187");
+            return Ok();
         }
 
-        [HttpGet("searchhours")]
-        public async Task<IActionResult> SearchHours()
-        {
-            var results = await _service.GetWeekdayDescriptionsAsync();
-            return Ok(results);
-        }
     }
 }
